@@ -224,9 +224,10 @@ class Step3TS(PipelineStep):
                 m = model.r_mols[frag_idx]
                 chg = int(sum(a.GetFormalCharge() for a in m.GetAtoms()))
                 mult = int(sum(a.GetNumRadicalElectrons() for a in m.GetAtoms())) + 1
-            new_mb = refine_fragment_shape(mb, method=method, charge=chg, mult=mult)
+            solvent = user_input.get("solvent") or global_state.get("solvent", "water")
+            new_mb = refine_fragment_shape(mb, method=method, charge=chg, mult=mult, solvent=solvent)
             return {"success": True, "molblock": new_mb, "fragment_index": frag_idx,
-                    "message": f"Reactant {frag_idx + 1} refined via {method.upper()} in-place."}
+                    "message": f"Reactant {frag_idx + 1} refined via {method.upper()} ({solvent}) in-place."}
         except Exception as e:
             return {"error": f"Fragment refinement failed: {e}"}
 

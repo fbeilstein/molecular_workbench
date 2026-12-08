@@ -6,11 +6,12 @@ from .calculators import make_xtb, _make_restrained_calc
 
 def run_guided_manual_ts(atoms, model, log):
     """Two-Stage Transition-Zone Valley Relaxation for crude manual positioning."""
-    log("=== Strategy: Quantum Valley Relaxation (Crude Manual Placement) ===")
+    solvent = getattr(model, "solvent", "water")
+    log(f"=== Strategy: Quantum Valley Relaxation (Crude Manual Placement, {str(solvent).upper()}) ===")
     log("  Stage 1: Relaxing into reaction valley under quantum forces (angles free)...")
 
     base = atoms.copy()
-    base.calc = make_xtb(model.charge, model.multiplicity)
+    base.calc = make_xtb(model.charge, model.multiplicity, solvent=solvent)
     targets = []
     for i, j in model.formed:
         targets.append((i, j, model.d0(i, j) + 0.65))
@@ -32,7 +33,7 @@ def run_guided_manual_ts(atoms, model, log):
     log("  Stage 2: Polishing saddle point with Sella DLC (guarded)...")
     from .calculators import guard_saddle_polish
     from .vibrations import analyse_mode
-    atoms.calc = make_xtb(model.charge, model.multiplicity)
+    atoms.calc = make_xtb(model.charge, model.multiplicity, solvent=solvent)
     ts_rep = None
     try:
         ts_rep = analyse_mode(atoms, model, log)

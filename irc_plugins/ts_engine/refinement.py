@@ -8,20 +8,20 @@ def _refine_mmff(mol):
     return mol.GetConformer().GetPositions()
 
 
-def _refine_xtb(mol, p_orig, charge, mult):
+def _refine_xtb(mol, p_orig, charge, mult, solvent="water"):
     from ase import Atoms
     from ase.optimize import LBFGS
-    from tblite.ase import TBLite
+    from .calculators import make_xtb
     symbols = [a.GetSymbol() for a in mol.GetAtoms()]
     frag_atoms = Atoms(symbols=symbols, positions=p_orig.copy())
-    frag_atoms.calc = TBLite(method="GFN2-xTB", charge=charge, multiplicity=mult, verbosity=0)
+    frag_atoms.calc = make_xtb(charge=charge, multiplicity=mult, solvent=solvent)
     opt = LBFGS(frag_atoms, logfile=None, maxstep=0.2)
     opt.run(fmax=0.04, steps=100)
     return frag_atoms.get_positions()
 
 
-def refine_fragment_shape(mol_block: str, method="mmff", charge=0, mult=1) -> str:
-    """Refine isolated molecule geometry in-place using MMFF94 or GFN2-xTB."""
+def refine_fragment_shape(mol_block: str, method="mmff", charge=0, mult=1, solvent="water") -> str:
+    """Refine isolated molecule geometry in-place using MMFF94 or GFN2-xTB (with implicit solvent)."""
     mol = Chem.MolFromMolBlock(mol_block, removeHs=False)
     if mol is None and mol_block:
         mol = Chem.MolFromMolBlock(mol_block, sanitize=False, removeHs=False)
@@ -33,7 +33,7 @@ def refine_fragment_shape(mol_block: str, method="mmff", charge=0, mult=1) -> st
     if m == "mmff":
         p_new = _refine_mmff(mol)
     elif m == "xtb":
-        p_new = _refine_xtb(mol, p_orig, charge, mult)
+        p_new = _refine_xtb(mol, p_orig, charge, mult, solvent=solvent)
     else:
         raise ValueError(f"Unknown refinement method: {method}")
 

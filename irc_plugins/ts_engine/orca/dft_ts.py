@@ -9,12 +9,16 @@ import tempfile
 from typing import Any, Dict, List, Optional
 import numpy as np
 
-from .executor import ORCA_BIN
+from .executor import ORCA_BIN, format_orca_cpcm
 
 
 def run_orca_dft_ts(atoms: Any, model: Any, log: Any, method: str = "r2SCAN-3c") -> List[Any]:
     """Run high-accuracy DFT transition state optimization with ORCA 6.1."""
-    log(f"=== Strategy: ORCA 6.1.1 High-Level DFT ({method}) ===")
+    solvent = getattr(model, "solvent", "water")
+    solv_spec = format_orca_cpcm(solvent)
+    solv_label = solv_spec if solv_spec else "GAS PHASE"
+    nprocs = min(4, os.cpu_count() or 4)
+    log(f"=== Strategy: ORCA 6.1.1 High-Level DFT ({method}, {solv_label}) ===")
     if not os.path.exists(ORCA_BIN):
         log(f"  ERROR: ORCA binary not found at {ORCA_BIN}")
         return []
@@ -32,7 +36,7 @@ def run_orca_dft_ts(atoms: Any, model: Any, log: Any, method: str = "r2SCAN-3c")
             from ..pose_sampler import run_genetic_swarm_ts
             run_genetic_swarm_ts(atoms, model, log)
 
-    log("  Step 2: Setting up ORCA input with OptTS...")
+    log(f"  Step 2: Setting up ORCA input with OptTS ({solv_label}, {nprocs} cores)...")
     tmpdir = tempfile.mkdtemp(prefix="orca_ts_")
     inp_file = os.path.join(tmpdir, "orca_ts.inp")
     out_file = os.path.join(tmpdir, "orca_ts.out")
@@ -40,15 +44,20 @@ def run_orca_dft_ts(atoms: Any, model: Any, log: Any, method: str = "r2SCAN-3c")
     try:
         symbols = atoms.get_chemical_symbols()
         positions = atoms.get_positions()
+        kw_line = " ".join(part for part in (method, solv_spec, "OptTS") if part)
         with open(inp_file, "w") as f:
-            f.write(f"! {method} OptTS\n")
-            f.write("%geom\n  MaxIter 30\nend\n")
+            f.write(f"! {kw_line}\n")
+            f.write(f"%pal nprocs {nprocs} end\n")
+            f.write("%geom\n")
+            if len(symbols) <= 35:
+                f.write("  Calc_Hess true\n")
+            f.write("  MaxIter 40\nend\n")
             f.write(f"* xyz {model.charge} {model.multiplicity}\n")
             for sym, pos in zip(symbols, positions):
                 f.write(f"  {sym:<2} {pos[0]:12.6f} {pos[1]:12.6f} {pos[2]:12.6f}\n")
             f.write("*\n")
 
-        log("  Step 3: Executing ORCA calculation (this may take 30-90 seconds)...")
+        log("  Step 3: Executing ORCA calculation (this may take 30-120 seconds)...")
         with open(out_file, "w") as out_fh:
             subprocess.run([ORCA_BIN, inp_file], stdout=out_fh, stderr=subprocess.STDOUT, cwd=tmpdir)
 
@@ -75,13 +84,13 @@ def run_orca_dft_ts(atoms: Any, model: Any, log: Any, method: str = "r2SCAN-3c")
             log("  ⚠️ ORCA reached maximum cycles without converging. Preserving pre-conditioned TS.")
 
         from ..calculators import make_xtb
-        atoms.calc = make_xtb(model.charge, model.multiplicity)
+        atoms.calc = make_xtb(model.charge, model.multiplicity, solvent=solvent)
         log("  ORCA calculation finished.")
         return []
     except Exception as e:
         log(f"  ORCA runner exception: {e}")
         from ..calculators import make_xtb
-        atoms.calc = make_xtb(model.charge, model.multiplicity)
+        atoms.calc = make_xtb(model.charge, model.multiplicity, solvent=solvent)
         return []
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
@@ -94,7 +103,7 @@ def eval_orca_dft_profile(full_raw: List[Dict[str, Any]], model: Any, solvent: s
         log(f"  ERROR: ORCA binary not found at {ORCA_BIN}")
         return full_raw
 
-    solv_spec = f"CPCM({solvent.capitalize()})" if solvent and solvent.lower() != "gas" else ""
+    solv_spec = format_orca_cpcm(solvent)
     n_frames = len(full_raw)
     if ts_index is None:
         ts_index = n_frames // 2
@@ -123,7 +132,7 @@ def eval_orca_dft_profile(full_raw: List[Dict[str, Any]], model: Any, solvent: s
             label = "TS" if idx == ts_index else "Reactant" if idx < ts_index else "Product"
             log(f"  [ORCA DFT] Calculating Frame {idx+1}/{n_frames} ({label})...")
             with open(out_file, "w") as out_fh:
-                subprocess.run([ORCA_BIN, inp_file], stdout=out_fh, stderr=subprocess.STDOUT)
+                subprocess.run([ORCA_BIN, inp_file], stdout=out_fh, stderr=subprocess.STDOUT, cwd=tmpdir)
             if os.path.exists(out_file):
                 with open(out_file) as of:
                     for line in of:

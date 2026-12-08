@@ -10,7 +10,7 @@ import tempfile
 from typing import Any, Dict, List, Optional
 import numpy as np
 
-from .executor import ORCA_BIN, run_orca_calc
+from .executor import ORCA_BIN, run_orca_calc, format_orca_cpcm
 from .parser import parse_orca_trj_file, build_trajectory_result
 
 
@@ -32,7 +32,7 @@ def run_orca_native_irc(atoms: Any, model: Any, solvent: str, log: Any, max_poin
     tmpdir = tempfile.mkdtemp(prefix="orca_native_irc_")
     inp_file = os.path.join(tmpdir, "orca_irc.inp")
     out_file = os.path.join(tmpdir, "orca_irc.out")
-    solv_spec = f"CPCM({solvent.capitalize()})" if solvent and solvent.lower() != "gas" else ""
+    solv_spec = format_orca_cpcm(solvent)
 
     symbols = atoms.get_chemical_symbols()
     positions = atoms.get_positions()
@@ -103,7 +103,7 @@ def run_orca_neb_ci(atoms: Any, model: Any, solvent: str, log: Any, n_images: in
     inp_file = os.path.join(tmpdir, "orca_neb.inp")
     out_file = os.path.join(tmpdir, "orca_neb.out")
     prod_file = os.path.join(tmpdir, "product.xyz")
-    solv_spec = f"CPCM({solvent.capitalize()})" if solvent and solvent.lower() != "gas" else ""
+    solv_spec = format_orca_cpcm(solvent)
 
     symbols = atoms.get_chemical_symbols()
     with open(prod_file, "w") as pf:

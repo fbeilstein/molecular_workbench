@@ -14,6 +14,43 @@ ORCA_BIN = "/data/orca/orca"
 os.environ["OMPI_MCA_rmaps_base_oversubscribe"] = "1"
 os.environ["OMPI_MCA_btl_vader_single_copy_mechanism"] = "none"
 
+_GAS_ALIASES = {"", "gas", "gas_phase", "none", "vacuum"}
+
+_ORCA_CPCM_SOLVENTS = {
+    "water": "Water",
+    "h2o": "Water",
+    "acetonitrile": "Acetonitrile",
+    "mecn": "Acetonitrile",
+    "ch3cn": "Acetonitrile",
+    "ch2cl2": "CH2Cl2",
+    "dcm": "CH2Cl2",
+    "dichloromethane": "CH2Cl2",
+    "dmso": "DMSO",
+    "dmf": "DMF",
+    "thf": "THF",
+    "methanol": "Methanol",
+    "meoh": "Methanol",
+    "ethanol": "Ethanol",
+    "etoh": "Ethanol",
+    "acetone": "Acetone",
+    "chloroform": "Chloroform",
+    "chcl3": "Chloroform",
+    "toluene": "Toluene",
+    "benzene": "Benzene",
+    "hexane": "Hexane",
+    "ether": "DiethylEther",
+    "diethylether": "DiethylEther",
+}
+
+
+def format_orca_cpcm(solvent: Optional[str]) -> str:
+    """Return an ORCA CPCM(<Solvent>) keyword for the given solvent name, or '' for gas phase."""
+    key = str(solvent or "").strip().lower()
+    if key in _GAS_ALIASES:
+        return ""
+    orca_name = _ORCA_CPCM_SOLVENTS.get(key, key.capitalize())
+    return f"CPCM({orca_name})"
+
 
 def run_orca_calc(
     symbols: List[str],
@@ -36,7 +73,7 @@ def run_orca_calc(
 
     inp_file = os.path.join(tmpdir, f"{name}.inp")
     out_file = os.path.join(tmpdir, f"{name}.out")
-    solv_spec = f"CPCM({solvent.capitalize()})" if solvent and solvent.lower() != "gas" else ""
+    solv_spec = format_orca_cpcm(solvent)
 
     with open(inp_file, "w") as f:
         f.write(f"! r2SCAN-3c {solv_spec} {extra_keywords}\n")

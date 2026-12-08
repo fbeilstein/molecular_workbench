@@ -9,6 +9,26 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 XTB_BIN = os.path.abspath(os.path.join(_HERE, "..", "..", "tools", "xtb", "bin", "xtb"))
 
 
+_XTB_GAS_ALIASES = {"", "gas", "gas_phase", "none", "vacuum"}
+_XTB_SOLVENT_ALIASES = {
+    "h2o": "water",
+    "mecn": "acetonitrile",
+    "ch3cn": "acetonitrile",
+    "dcm": "ch2cl2",
+    "dichloromethane": "ch2cl2",
+    "meoh": "methanol",
+    "etoh": "ethanol",
+    "chcl3": "chloroform",
+}
+
+
+def _normalize_xtb_solvent(solvent):
+    key = str(solvent or "").strip().lower()
+    if key in _XTB_GAS_ALIASES:
+        return None
+    return _XTB_SOLVENT_ALIASES.get(key, key)
+
+
 class XtbCalculator(Calculator):
     """ASE Calculator wrapper for xTB binary supporting ALPB implicit solvation."""
     implemented_properties = ["energy", "forces"]
@@ -17,7 +37,7 @@ class XtbCalculator(Calculator):
         super().__init__(**kwargs)
         self.charge = int(charge)
         self.multiplicity = int(multiplicity)
-        self.solvent = solvent.lower() if solvent and solvent.lower() not in ("gas", "none", "vacuum", "") else None
+        self.solvent = _normalize_xtb_solvent(solvent)
         self._tempdir = tempfile.TemporaryDirectory(prefix="xtb_calc_")
         self._workdir = self._tempdir.name
 
@@ -59,9 +79,10 @@ class XtbCalculator(Calculator):
 
 
 def make_xtb(charge: int, multiplicity: int, solvent: str = None):
-    """Factory for GFN2-xTB calculator with optional implicit solvent (e.g. 'water', 'alpb')."""
-    if solvent and solvent.lower() not in ("gas", "none", "vacuum", ""):
-        return XtbCalculator(charge=charge, multiplicity=multiplicity, solvent=solvent)
+    """Factory for GFN2-xTB calculator with optional implicit solvent (e.g. 'water', 'acetonitrile', 'ch2cl2')."""
+    norm_solv = _normalize_xtb_solvent(solvent)
+    if norm_solv:
+        return XtbCalculator(charge=charge, multiplicity=multiplicity, solvent=norm_solv)
     from tblite.ase import TBLite
     return TBLite(method="GFN2-xTB", charge=charge, multiplicity=multiplicity, verbosity=0,
                   electronic_temperature=1000.0, max_iterations=600, mixer_damping=0.2)
@@ -198,8 +219,9 @@ def _xtb_hess_imaginary_modes(atoms, charge, multiplicity, solvent=None, imag_cu
                 for s, (x, y, z) in zip(syms, pos):
                     f.write(f"{s} {x:.8f} {y:.8f} {z:.8f}\n")
             cmd = [XTB_BIN, "ts.xyz", "--hess", "--chrg", str(int(charge)), "--uhf", str(max(0, int(multiplicity) - 1))]
-            if solvent and str(solvent).lower() not in ("gas", "none", "vacuum", ""):
-                cmd += ["--alpb", str(solvent).lower()]
+            norm_solv = _normalize_xtb_solvent(solvent)
+            if norm_solv:
+                cmd += ["--alpb", norm_solv]
             env = os.environ.copy()
             env.setdefault("OMP_NUM_THREADS", "4")
             env.setdefault("MKL_NUM_THREADS", "1")

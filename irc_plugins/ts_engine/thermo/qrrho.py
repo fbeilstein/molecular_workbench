@@ -17,7 +17,7 @@ import numpy as np
 from ase import Atoms
 from ase.data import atomic_masses, covalent_radii
 
-from ..calculators import XTB_BIN
+from ..calculators import XTB_BIN, _normalize_xtb_solvent
 
 # Universal Physical Constants
 HARTREE_TO_KCAL = 627.5094740631
@@ -117,8 +117,9 @@ def _run_xtb_hessian_thermo(
                 f.write(f"{s:<2} {x:12.6f} {y:12.6f} {z:12.6f}\n")
 
         cmd = [XTB_BIN, "mol.xyz", "--hess", "--chrg", str(int(charge)), "--uhf", str(int(mult) - 1)]
-        if solvent and solvent.lower() not in ("gas", "none", "vacuum", ""):
-            cmd += ["--alpb", solvent.lower()]
+        norm_solv = _normalize_xtb_solvent(solvent)
+        if norm_solv:
+            cmd += ["--alpb", norm_solv]
 
         env = os.environ.copy()
         env.setdefault("OMP_NUM_THREADS", "4")
@@ -468,8 +469,9 @@ def compute_fragment_charges_and_multiplicities(
                 for s, (x, y, z) in zip(symbols, atoms.get_positions()):
                     f.write(f"{s:<2} {x:12.6f} {y:12.6f} {z:12.6f}\n")
             cmd = [XTB_BIN, "mol.xyz", "--grad", "--chrg", str(total_charge), "--uhf", str(total_mult - 1)]
-            if solvent:
-                cmd += ["--alpb", solvent]
+            norm_solv = _normalize_xtb_solvent(solvent)
+            if norm_solv:
+                cmd += ["--alpb", norm_solv]
             res = subprocess.run(cmd, cwd=td, capture_output=True, text=True)
             chrg_file = os.path.join(td, "charges")
             if os.path.exists(chrg_file):
