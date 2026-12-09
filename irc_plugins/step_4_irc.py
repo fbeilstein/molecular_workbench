@@ -125,9 +125,14 @@ class Step4IRC(PipelineStep):
             if not traj or not isinstance(traj, dict) or not traj.get("frames"):
                 return {"error": "Failed to calculate IRC trajectory. Check log for details."}
 
-            # Apply rigorous, continuous Free Energy (ΔG) thermodynamics
-            from .ts_engine.free_energy_engine import compute_pathway_free_energy
-            traj = compute_pathway_free_energy(traj, model, solvent=solvent, log_fn=log)
+            # Apply rigorous, continuous Free Energy (ΔG) thermodynamics (skip if ORCA Thermo already computed it)
+            if traj.get("thermo_data", {}).get("source") != "orca_freq":
+                from .ts_engine.free_energy_engine import compute_pathway_free_energy
+                traj = compute_pathway_free_energy(traj, model, solvent=solvent, log_fn=log)
+
+            traj["engine"] = engine
+            traj["orca_mode"] = orca_mode if engine == "orca" else None
+            traj["solvent"] = solvent
 
             # Persist trajectory JSON with previous backup
             try:

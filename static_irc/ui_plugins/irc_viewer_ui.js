@@ -192,11 +192,24 @@ export const IRCViewerUI = {
             }
         }
 
+        // Persist Engine and ORCA Accuracy Mode across step switches (do not silently reset to xTB)
+        const savedEngine = state.irc_engine || localStorage.getItem('irc_engine') || (currentTrajectory && currentTrajectory.engine) || 'xtb';
+        const savedOrcaMode = state.irc_orca_mode || localStorage.getItem('irc_orca_mode') || (currentTrajectory && currentTrajectory.orca_mode) || 'sp';
         if (dom.engineSelect) {
-            dom.engineSelect.onchange = () => updateEngineAndModeUI();
+            dom.engineSelect.value = savedEngine;
+            dom.engineSelect.onchange = () => {
+                state.irc_engine = dom.engineSelect.value;
+                try { localStorage.setItem('irc_engine', dom.engineSelect.value); } catch (e) {}
+                updateEngineAndModeUI();
+            };
         }
         if (dom.orcaModeSelect) {
-            dom.orcaModeSelect.onchange = () => updateEngineAndModeUI();
+            dom.orcaModeSelect.value = savedOrcaMode;
+            dom.orcaModeSelect.onchange = () => {
+                state.irc_orca_mode = dom.orcaModeSelect.value;
+                try { localStorage.setItem('irc_orca_mode', dom.orcaModeSelect.value); } catch (e) {}
+                updateEngineAndModeUI();
+            };
         }
         updateEngineAndModeUI();
 

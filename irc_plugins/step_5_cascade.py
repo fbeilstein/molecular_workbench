@@ -117,11 +117,16 @@ class Step5Cascade(PipelineStep):
 
             if traj_data and traj_data.get("frames"):
                 smi = traj_data.get("reaction_smiles") or s.get("smiles", "")
+                td_src = (traj_data.get("thermo_data") or {}).get("source") or (traj_data.get("barriers") or {}).get("source")
+                f0_e = (traj_data.get("frames") or [{}])[0].get("energy_ev")
+                inferred_engine = traj_data.get("engine") or ("orca" if (td_src == "orca_freq" or (f0_e is not None and abs(float(f0_e)) > 3000.0)) else "xtb")
                 results.append({
                     "step_id": sid, "step_index": s_idx, "title": s.get("title", f"Step {s_idx}"),
                     "path": t_path, "filename": f"{sid}_irc_trajectory.json", "reaction_smiles": smi,
                     "n_frames": len(traj_data.get("frames", [])), "n_atoms": len(traj_data.get("symbols", [])),
-                    "n_steps": 1, "barriers": traj_data.get("barriers", {}), "data": traj_data
+                    "n_steps": 1, "barriers": traj_data.get("barriers", {}),
+                    "engine": inferred_engine, "orca_mode": traj_data.get("orca_mode") or ("thermo" if td_src == "orca_freq" else None),
+                    "data": traj_data
                 })
         return results
 
@@ -162,7 +167,8 @@ class Step5Cascade(PipelineStep):
         traj_meta = [{
             "step_id": a.get("step_id", f"step_{i+1}"), "step_index": a.get("step_index", i + 1),
             "title": a.get("title", f"Step {i+1}"), "filename": a["filename"], "path": a["path"],
-            "reaction_smiles": a["reaction_smiles"], "n_frames": a["n_frames"], "n_atoms": a["n_atoms"]
+            "reaction_smiles": a["reaction_smiles"], "n_frames": a["n_frames"], "n_atoms": a["n_atoms"],
+            "engine": a.get("engine", "xtb"), "orca_mode": a.get("orca_mode")
         } for i, a in enumerate(available)]
 
         return {

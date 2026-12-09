@@ -11,18 +11,90 @@ from scipy.optimize import linear_sum_assignment
 from .rigid_superposition import kabsch_fit, compute_rmsd
 
 
-def _get_h_neighbors(traj: Dict[str, Any], heavy_idx: int) -> List[int]:
-    """Retrieve atom indices of hydrogens directly bonded to a given heavy atom."""
-    res = []
+def _active_bond_order(bond: Dict[str, Any], side: str) -> float:
+    """Return active bond order for the given reaction side ('product' or 'reactant'), or 0 if absent."""
+    btype = bond.get("type", "")
+    if side == "product":
+        if btype == "breaking":
+            return 0.0
+        return float(bond.get("p_order", bond.get("order", 1)))
+    if btype == "forming":
+        return 0.0
+    return float(bond.get("r_order", bond.get("order", 1)))
+
+
+def _get_h_neighbors(
+    traj: Dict[str, Any],
+    heavy_idx: int,
+    side: str = "reactant",
+    allowed_indices: Optional[Set[int]] = None,
+) -> List[int]:
+    """Retrieve atom indices of hydrogens directly bonded to a heavy atom on the given reaction side."""
+    res: List[int] = []
     syms = traj.get("symbols", [])
     for b in traj.get("bonds", []):
+        if _active_bond_order(b, side) <= 0.0:
+            continue
         u = b.get("from", b[0] if isinstance(b, (list, tuple)) else 0)
         v = b.get("to", b[1] if isinstance(b, (list, tuple)) else 0)
         if u == heavy_idx and v < len(syms) and syms[v] == "H":
-            res.append(v)
+            if allowed_indices is None or v in allowed_indices:
+                res.append(v)
         elif v == heavy_idx and u < len(syms) and syms[u] == "H":
-            res.append(u)
+            if allowed_indices is None or u in allowed_indices:
+                res.append(u)
     return res
+
+
+def _build_heavy_submol(
+    traj: Dict[str, Any],
+    frag: Dict[str, Any],
+    side: str,
+    coords: Optional[np.ndarray] = None,
+) -> Tuple[Optional[Chem.Mol], List[int]]:
+    """
+    Build an RDKit heavy-atom Mol directly from trajectory symbols, active side bonds,
+    and fragment atom_indices so RDKit atom i corresponds strictly to heavy_idxs[i].
+    """
+    syms = traj.get("symbols", [])
+    frag_idxs = [int(i) for i in frag.get("atom_indices", []) if int(i) < len(syms)]
+    heavy_idxs = [i for i in frag_idxs if syms[i] != "H"]
+    if not heavy_idxs:
+        return None, []
+
+    idx_set = set(heavy_idxs)
+    old_to_new = {old: new for new, old in enumerate(heavy_idxs)}
+    rw = Chem.RWMol()
+    for old in heavy_idxs:
+        rw.AddAtom(Chem.Atom(syms[old]))
+
+    added_bonds = 0
+    for b in traj.get("bonds", []):
+        u = b.get("from", b[0] if isinstance(b, (list, tuple)) else 0)
+        v = b.get("to", b[1] if isinstance(b, (list, tuple)) else 0)
+        if u not in idx_set or v not in idx_set:
+            continue
+        order = _active_bond_order(b, side)
+        if order <= 0.0:
+            continue
+        bt = {
+            1: Chem.BondType.SINGLE,
+            2: Chem.BondType.DOUBLE,
+            3: Chem.BondType.TRIPLE,
+        }.get(int(round(order)), Chem.BondType.SINGLE)
+        if rw.GetBondBetweenAtoms(old_to_new[u], old_to_new[v]) is None:
+            rw.AddBond(old_to_new[u], old_to_new[v], bt)
+            added_bonds += 1
+
+    # Distance-based fallback only if trajectory lacks bond records for a multi-heavy fragment
+    if added_bonds == 0 and len(heavy_idxs) > 1 and coords is not None and len(coords) > max(heavy_idxs):
+        for a_i in range(len(heavy_idxs)):
+            for b_i in range(a_i + 1, len(heavy_idxs)):
+                d = float(np.linalg.norm(coords[heavy_idxs[a_i]] - coords[heavy_idxs[b_i]]))
+                if d < 1.95:
+                    rw.AddBond(a_i, b_i, Chem.BondType.SINGLE)
+
+    return rw.GetMol(), heavy_idxs
 
 
 def _match_intermediate_fragment(
@@ -33,20 +105,30 @@ def _match_intermediate_fragment(
     p_last: np.ndarray,
     p_first: np.ndarray
 ) -> List[Dict[str, Any]]:
-    """Match a common intermediate fragment using graph isomorphism + local H-pairing across proper rotation and enantiomeric reflection."""
-    m_prev = Chem.MolFromSmiles(f_prev.get("smiles", ""))
-    m_next = Chem.MolFromSmiles(f_next.get("smiles", ""))
-    if not m_prev or not m_next:
+    """
+    Match a common intermediate fragment via exact trajectory-graph isomorphism
+    (preserving true atom-index order rather than canonical SMILES order) plus
+    active-side local H-pairing across proper SE(3) rotation and O(3) reflection.
+    """
+    m_prev, heavy_p = _build_heavy_submol(traj_prev, f_prev, "product", p_last)
+    m_next, heavy_n = _build_heavy_submol(traj_next, f_next, "reactant", p_first)
+    if m_prev is None or m_next is None or m_prev.GetNumAtoms() != m_next.GetNumAtoms():
         return []
 
-    # Get topological substructure matches of m_prev inside m_next
+    frag_set_p = set(int(i) for i in f_prev.get("atom_indices", []))
+    frag_set_n = set(int(i) for i in f_next.get("atom_indices", []))
+
+    # Exact bond-order-respecting graph isomorphism on trajectory-indexed heavy atoms
     matches = m_next.GetSubstructMatches(m_prev, uniquify=False)
     if not matches:
-        return []
-
-    idxs_p = f_prev.get("atom_indices", [])
-    idxs_n = f_next.get("atom_indices", [])
-    if len(idxs_p) < len(m_prev.GetAtoms()) or len(idxs_n) < len(m_next.GetAtoms()):
+        # Relax bond orders (e.g., resonant/delocalized orders) while preserving exact element + connectivity
+        def _single_only(mol: Chem.Mol) -> Chem.Mol:
+            rw = Chem.RWMol(mol)
+            for bnd in rw.GetBonds():
+                bnd.SetBondType(Chem.BondType.SINGLE)
+            return rw.GetMol()
+        matches = _single_only(m_next).GetSubstructMatches(_single_only(m_prev), uniquify=False)
+    if not matches:
         return []
 
     # Parity reflection matrix (inverts chirality for enantiomer matching in achiral solvent)
@@ -62,9 +144,16 @@ def _match_intermediate_fragment(
     best_R_ref = np.eye(3)
     best_t_ref = np.zeros(3)
 
+    hp_cache = {u: _get_h_neighbors(traj_prev, u, "product", frag_set_p) for u in heavy_p}
+    hn_cache = {v: _get_h_neighbors(traj_next, v, "reactant", frag_set_n) for v in heavy_n}
+
     for m in matches:
-        # 1. Map heavy atoms exactly via chemical graph isomorphism
-        heavy_map = {idxs_p[i]: idxs_n[m[i]] for i in range(len(m))}
+        # 1. Map heavy atoms exactly via chemical graph isomorphism on actual trajectory indices
+        heavy_map = {heavy_p[i]: heavy_n[m[i]] for i in range(len(m))}
+        # Verify exact H-count equivalence on every matched heavy atom (prevents CH3 <-> C#N swaps)
+        if any(len(hp_cache[u]) != len(hn_cache[v]) for u, v in heavy_map.items()):
+            continue
+
         p_heavy = np.array([p_last[k] for k in heavy_map.keys()])
         q_heavy = np.array([p_first[v] for v in heavy_map.values()])
 
@@ -72,17 +161,16 @@ def _match_intermediate_fragment(
         R_init, t_init = kabsch_fit(p_heavy, q_heavy)
         full_map_std = dict(heavy_map)
         for u, v in heavy_map.items():
-            hp = _get_h_neighbors(traj_prev, u)
-            hn = _get_h_neighbors(traj_next, v)
-            if len(hp) == len(hn) and len(hp) > 0:
-                if len(hp) == 1:
-                    full_map_std[hp[0]] = hn[0]
-                else:
-                    q_rot = p_first[hn] @ R_init.T + t_init
-                    cost = np.linalg.norm(p_last[hp, None, :] - q_rot[None, :, :], axis=2)
-                    r_i, c_i = linear_sum_assignment(cost)
-                    for r, c in zip(r_i, c_i):
-                        full_map_std[hp[r]] = hn[c]
+            hp = hp_cache[u]
+            hn = hn_cache[v]
+            if len(hp) == 1:
+                full_map_std[hp[0]] = hn[0]
+            elif len(hp) > 1:
+                q_rot = p_first[hn] @ R_init.T + t_init
+                cost = np.linalg.norm(p_last[hp, None, :] - q_rot[None, :, :], axis=2)
+                r_i, c_i = linear_sum_assignment(cost)
+                for r, c in zip(r_i, c_i):
+                    full_map_std[hp[r]] = hn[c]
 
         p_all_std = np.array([p_last[k] for k in full_map_std.keys()])
         q_all_std = np.array([p_first[v] for v in full_map_std.values()])
@@ -100,17 +188,16 @@ def _match_intermediate_fragment(
         R_ref_init, t_ref_init = kabsch_fit(p_heavy, q_refl_heavy)
         full_map_ref = dict(heavy_map)
         for u, v in heavy_map.items():
-            hp = _get_h_neighbors(traj_prev, u)
-            hn = _get_h_neighbors(traj_next, v)
-            if len(hp) == len(hn) and len(hp) > 0:
-                if len(hp) == 1:
-                    full_map_ref[hp[0]] = hn[0]
-                else:
-                    q_rot_ref = (p_first[hn] @ M_refl) @ R_ref_init.T + t_ref_init
-                    cost = np.linalg.norm(p_last[hp, None, :] - q_rot_ref[None, :, :], axis=2)
-                    r_i, c_i = linear_sum_assignment(cost)
-                    for r, c in zip(r_i, c_i):
-                        full_map_ref[hp[r]] = hn[c]
+            hp = hp_cache[u]
+            hn = hn_cache[v]
+            if len(hp) == 1:
+                full_map_ref[hp[0]] = hn[0]
+            elif len(hp) > 1:
+                q_rot_ref = (p_first[hn] @ M_refl) @ R_ref_init.T + t_ref_init
+                cost = np.linalg.norm(p_last[hp, None, :] - q_rot_ref[None, :, :], axis=2)
+                r_i, c_i = linear_sum_assignment(cost)
+                for r, c in zip(r_i, c_i):
+                    full_map_ref[hp[r]] = hn[c]
 
         p_all_ref = np.array([p_last[k] for k in full_map_ref.keys()])
         q_all_ref = np.array([p_first[v] for v in full_map_ref.values()]) @ M_refl
@@ -158,6 +245,16 @@ def _match_intermediate_fragment(
     return results
 
 
+def _canonical_frag_smiles(smi: str) -> str:
+    if not smi:
+        return ""
+    try:
+        m = Chem.MolFromSmiles(smi)
+        return Chem.MolToSmiles(Chem.RemoveHs(m), isomericSmiles=False) if m else ""
+    except Exception:
+        return ""
+
+
 def find_step_chemical_overlaps(
     step_prev: Dict[str, Any],
     step_next: Dict[str, Any],
@@ -166,7 +263,10 @@ def find_step_chemical_overlaps(
 ) -> List[Dict[str, Any]]:
     """
     Find all coinciding chemical intermediate molecules between step_prev and step_next.
-    Guarantees that identical intermediate fragments coincide 100% with no missing/redundant atoms.
+    Ranks larger common scaffolds ahead of small diatomics/ions (preventing rotationally
+    degenerate 2-atom alignments like CN- from overriding an 11-atom core scaffold) and
+    attaches secondary coinciding fragments so their global atom IDs and bridge trajectories
+    remain continuous instead of teleporting.
     """
     p_frames = step_prev.get("frames", [])
     n_frames = step_next.get("frames", [])
@@ -182,32 +282,99 @@ def find_step_chemical_overlaps(
     prods = step_prev.get("fragments", {}).get("products", [])
     reacs = step_next.get("fragments", {}).get("reactants", [])
 
+    # Collect matches per (p_idx, r_idx) pair
+    pair_matches: Dict[Tuple[int, int], List[Dict[str, Any]]] = {}
     candidates: List[Dict[str, Any]] = []
 
     for p_idx, fp in enumerate(prods):
-        can_p = Chem.CanonSmiles(fp.get("smiles", "")) if fp.get("smiles") else ""
+        can_p = _canonical_frag_smiles(fp.get("smiles", ""))
         if not can_p:
             continue
         for r_idx, fr in enumerate(reacs):
-            can_r = Chem.CanonSmiles(fr.get("smiles", "")) if fr.get("smiles") else ""
+            can_r = _canonical_frag_smiles(fr.get("smiles", ""))
             if can_r and can_p == can_r:
                 matches = _match_intermediate_fragment(fp, fr, step_prev, step_next, p_last, p_first)
-                for m_idx, match_info in enumerate(matches):
+                if not matches:
+                    continue
+                pair_matches[(p_idx, r_idx)] = matches
+                for match_info in matches:
                     formula = fp.get("formula") or fr.get("formula") or can_p
                     is_ref = match_info.get("is_reflected", False)
                     cand_id = f"mol_{p_idx}_{r_idx}_ref" if is_ref else f"mol_{p_idx}_{r_idx}"
                     tag = "Enantiomer Inverted" if is_ref else "Exact Graph Match"
-                    match_info.update({
+                    cand = dict(match_info)
+                    cand.update({
                         "id": cand_id,
                         "label": f"{formula} ({tag}, {match_info['num_atoms']} atoms, RMSD: {match_info['rmsd']:.4f} Å)",
                         "formula": formula,
                         "smiles": can_p,
+                        "p_frag_idx": p_idx,
+                        "r_frag_idx": r_idx,
                         "prev_frame": f_p,
-                        "next_frame": f_n
+                        "next_frame": f_n,
                     })
-                    candidates.append(match_info)
+                    candidates.append(cand)
 
-    candidates.sort(key=lambda c: c["rmsd"])
+    # Attach secondary common fragments (e.g. CN- alongside MVK) using hero's (R, t, refl_mat)
+    # so they preserve global atom IDs and glide smoothly across the bridge without distorting (R, t).
+    for cand in candidates:
+        used_p = {cand["p_frag_idx"]}
+        used_r = {cand["r_frag_idx"]}
+        R = np.array(cand["R"])
+        t = np.array(cand["t"])
+        is_ref = bool(cand.get("is_reflected", False))
+        refl_mat = np.array(cand.get("refl_mat", np.eye(3)))
+
+        all_prev = list(cand["prev_indices"])
+        all_next = list(cand["next_indices"])
+        extra_formulas: List[str] = []
+
+        # Greedily attach any disjoint common fragments (largest first)
+        other_pairs = sorted(
+            [
+                (pr, ms) for pr, ms in pair_matches.items()
+                if pr[0] not in used_p and pr[1] not in used_r
+            ],
+            key=lambda kv: -kv[1][0]["num_atoms"],
+        )
+        for (op_idx, or_idx), ms in other_pairs:
+            if op_idx in used_p or or_idx in used_r:
+                continue
+            # Pick the isomorphism of the secondary fragment closest in 3D under the hero's transform
+            best_sec = None
+            best_dist = 1e9
+            for m_sec in ms:
+                if bool(m_sec.get("is_reflected", False)) != is_ref and len(ms) > 1:
+                    continue
+                q_sec = p_first[m_sec["next_indices"]]
+                if is_ref:
+                    q_sec = q_sec @ refl_mat
+                q_sec_al = q_sec @ R.T + t
+                d_sec = compute_rmsd(p_last[m_sec["prev_indices"]], q_sec_al)
+                if d_sec < best_dist:
+                    best_dist = d_sec
+                    best_sec = m_sec
+            if best_sec is None:
+                best_sec = ms[0]
+            all_prev.extend(best_sec["prev_indices"])
+            all_next.extend(best_sec["next_indices"])
+            used_p.add(op_idx)
+            used_r.add(or_idx)
+            sec_form = prods[op_idx].get("formula") or reacs[or_idx].get("formula") or ""
+            if sec_form:
+                extra_formulas.append(sec_form)
+
+        cand["hero_prev_indices"] = list(cand["prev_indices"])
+        cand["hero_next_indices"] = list(cand["next_indices"])
+        cand["prev_indices"] = all_prev
+        cand["next_indices"] = all_next
+        cand["total_matched_atoms"] = len(all_prev)
+        if extra_formulas:
+            cand["secondary_formulas"] = extra_formulas
+
+    # Rank strictly by hero scaffold size first (so 11-atom MVK beats 2-atom CN-),
+    # breaking ties (e.g. proper SE(3) vs enantiomer-inverted of the same scaffold) by lowest RMSD.
+    candidates.sort(key=lambda c: (-int(c.get("num_atoms", 0)), float(c.get("rmsd", 999.0))))
     return candidates
 
 

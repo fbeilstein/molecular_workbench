@@ -19,6 +19,7 @@ export function renderEnergyProfile(canvas, trajectory, currentIdx, onPointClick
     const plotH = h - padTop - padBottom;
 
     const frames = trajectory.frames;
+    const nFrames = frames.length;
     const s_vals = frames.map((f, i) => f.s_arc !== undefined ? f.s_arc : (f.step !== undefined ? f.step : i));
     const e_vals = frames.map(f => f.rel_energy_kcal !== undefined ? f.rel_energy_kcal : (f.energy_kcal !== undefined ? f.energy_kcal : 0.0));
 
@@ -26,10 +27,11 @@ export function renderEnergyProfile(canvas, trajectory, currentIdx, onPointClick
     const maxS = Math.max(...s_vals);
     const minE = Math.min(...e_vals, 0);
     const maxE = Math.max(...e_vals, 0);
-    const rangeS = (maxS - minS) || 1.0;
     const rangeE = (maxE - minE) || 1.0;
 
-    const toX = s => padLeft + ((s - minS) / rangeS) * plotW;
+    // Uniform horizontal spacing by frame index prevents heavy-fragment Approach/Departure arms
+    // from squishing light-atom (H-transfer) chemical IRC segments into a 2-pixel vertical cliff.
+    const toXIdx = idx => padLeft + (nFrames > 1 ? (idx / (nFrames - 1)) * plotW : 0);
     const toY = e => padTop + plotH - ((e - minE) / rangeE) * plotH;
 
     // Grid lines & Axes
@@ -51,11 +53,11 @@ export function renderEnergyProfile(canvas, trajectory, currentIdx, onPointClick
     ctx.stroke();
     ctx.setLineDash([]);
 
-    // Asymptotic Approach boundary if present
+    // Asymptotic Approach & Departure boundaries if present
     const asympCount = trajectory.asymp_r_count || 0;
-    if (asympCount > 0 && asympCount < frames.length) {
-        const asympS = frames[asympCount].s_arc !== undefined ? frames[asympCount].s_arc : asympCount;
-        const ax = toX(asympS);
+    const departCount = trajectory.asymp_p_count || 0;
+    if (asympCount > 0 && asympCount < nFrames) {
+        const ax = toXIdx(asympCount);
         ctx.strokeStyle = 'rgba(148, 163, 184, 0.4)';
         ctx.setLineDash([2, 2]);
         ctx.beginPath();
@@ -69,15 +71,31 @@ export function renderEnergyProfile(canvas, trajectory, currentIdx, onPointClick
         ctx.fillText('Approach', padLeft + 6, padTop + 12);
         ctx.fillText('Chemical IRC', ax + 6, padTop + 12);
     }
+    if (departCount > 0 && departCount < nFrames) {
+        const departStart = nFrames - 1 - departCount;
+        if (departStart > asympCount) {
+            const dx = toXIdx(departStart);
+            ctx.strokeStyle = 'rgba(148, 163, 184, 0.4)';
+            ctx.setLineDash([2, 2]);
+            ctx.beginPath();
+            ctx.moveTo(dx, padTop);
+            ctx.lineTo(dx, padTop + plotH);
+            ctx.stroke();
+            ctx.setLineDash([]);
+
+            ctx.fillStyle = '#94a3b8';
+            ctx.font = '9px sans-serif';
+            ctx.fillText('Departure', dx + 6, padTop + 12);
+        }
+    }
 
     // Curve
     ctx.strokeStyle = '#4f6ef7';
     ctx.lineWidth = 2.5;
     ctx.beginPath();
     frames.forEach((f, idx) => {
-        const s = f.s_arc !== undefined ? f.s_arc : (f.step !== undefined ? f.step : idx);
         const e = f.rel_energy_kcal !== undefined ? f.rel_energy_kcal : (f.energy_kcal !== undefined ? f.energy_kcal : 0.0);
-        const x = toX(s);
+        const x = toXIdx(idx);
         const y = toY(e);
         if (idx === 0) ctx.moveTo(x, y);
         else ctx.lineTo(x, y);
@@ -95,14 +113,14 @@ export function renderEnergyProfile(canvas, trajectory, currentIdx, onPointClick
     );
 
     // Points on curve
+    const departStartIdx = departCount > 0 ? (nFrames - departCount) : nFrames;
     frames.forEach((f, idx) => {
-        const s = f.s_arc !== undefined ? f.s_arc : (f.step !== undefined ? f.step : idx);
         const e = f.rel_energy_kcal !== undefined ? f.rel_energy_kcal : (f.energy_kcal !== undefined ? f.energy_kcal : 0.0);
-        const x = toX(s);
+        const x = toXIdx(idx);
         const y = toY(e);
         if (tsIndices.has(idx)) {
             ctx.fillStyle = '#e11d48';
-        } else if (idx < asympCount) {
+        } else if (idx < asympCount || idx >= departStartIdx) {
             ctx.fillStyle = '#93c5fd';
         } else {
             ctx.fillStyle = '#3b82f6';
@@ -115,9 +133,8 @@ export function renderEnergyProfile(canvas, trajectory, currentIdx, onPointClick
     // Active Frame Highlight
     if (frames[currentIdx]) {
         const curF = frames[currentIdx];
-        const curS = curF.s_arc !== undefined ? curF.s_arc : (curF.step !== undefined ? curF.step : currentIdx);
         const curE = curF.rel_energy_kcal !== undefined ? curF.rel_energy_kcal : (curF.energy_kcal !== undefined ? curF.energy_kcal : 0.0);
-        const curX = toX(curS);
+        const curX = toXIdx(currentIdx);
         const curY = toY(curE);
 
         // Vertical highlight bar
@@ -174,10 +191,8 @@ export function renderEnergyProfile(canvas, trajectory, currentIdx, onPointClick
     if (trajectory.step_boundaries && trajectory.step_boundaries.length > 1) {
         let prevRight = padLeft + ctx.measureText(`s: ${minS.toFixed(1)}`).width + 8;
         trajectory.step_boundaries.forEach(sb => {
-            const tsF = frames[sb.ts_frame];
-            if (tsF) {
-                const tsS = tsF.s_arc !== undefined ? tsF.s_arc : tsF.step;
-                const tsX = toX(tsS);
+            if (!sb.is_barrierless && sb.ts_frame !== null && sb.ts_frame !== undefined && frames[sb.ts_frame]) {
+                const tsX = toXIdx(sb.ts_frame);
                 const lbl = `TS ${sb.step_index}`;
                 const lblW = ctx.measureText(lbl).width;
                 const drawX = Math.max(prevRight, Math.min(tsX - lblW / 2, endLabelX - lblW - 8));
@@ -191,7 +206,7 @@ export function renderEnergyProfile(canvas, trajectory, currentIdx, onPointClick
         const startRight = padLeft + ctx.measureText(`s: ${minS.toFixed(1)}`).width + 8;
         const tsF = frames[trajectory.ts_frame_index];
         const tsS = tsF ? (tsF.s_arc !== undefined ? tsF.s_arc : 0) : 0;
-        const tsX = toX(tsS);
+        const tsX = toXIdx(trajectory.ts_frame_index);
         const tsLabel = `s: ${tsS.toFixed(1)} (TS)`;
         const tsW = ctx.measureText(tsLabel).width;
         const drawX = Math.max(startRight, Math.min(tsX - tsW / 2, endLabelX - tsW - 8));
@@ -210,8 +225,7 @@ export function renderEnergyProfile(canvas, trajectory, currentIdx, onPointClick
         let closestIdx = 0;
         let minDist = 9999;
         frames.forEach((f, idx) => {
-            const s = f.s_arc !== undefined ? f.s_arc : (f.step !== undefined ? f.step : idx);
-            const x = toX(s);
+            const x = toXIdx(idx);
             const dist = Math.abs(x - clickX);
             if (dist < minDist) {
                 minDist = dist;

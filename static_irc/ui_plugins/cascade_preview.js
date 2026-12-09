@@ -34,6 +34,14 @@ export function renderSequenceList(dom, state, onModified) {
         dom.seqList.appendChild(notice);
     }
 
+    const enginesUsed = new Set(currentTrajs.map(t => (t.engine || 'xtb').toLowerCase()));
+    if (enginesUsed.size > 1) {
+        const mixWarn = document.createElement('div');
+        mixWarn.style.cssText = 'font-size:11px;color:#991b1b;background:#fef2f2;border:1px solid #fecaca;border-radius:4px;padding:5px 8px;margin-bottom:6px;line-height:1.35;';
+        mixWarn.textContent = '⚠️ Mixed engines detected (ORCA + xTB). Recompute all steps with the same engine for an accurate cascade energy profile.';
+        dom.seqList.appendChild(mixWarn);
+    }
+
     currentTrajs.forEach((t, i) => {
         const sRow = document.createElement('div');
         sRow.style.cssText = 'display:flex;align-items:center;gap:6px;font-size:12px;padding:6px 8px;background:#ffffff;border:1px solid #e2e8f0;border-radius:6px;';
@@ -51,6 +59,16 @@ export function renderSequenceList(dom, state, onModified) {
         const fCount = document.createElement('span');
         fCount.style.cssText = 'color:#64748b;font-size:11px;';
         fCount.textContent = `${t.n_frames}f`;
+
+        const engBadge = document.createElement('span');
+        const isOrcaStep = (t.engine || '').toLowerCase() === 'orca';
+        engBadge.style.cssText = isOrcaStep
+            ? 'padding:1px 5px;border-radius:3px;font-size:10px;font-weight:600;background:#dcfce7;color:#166534;'
+            : 'padding:1px 5px;border-radius:3px;font-size:10px;font-weight:600;background:#fef3c7;color:#92400e;';
+        engBadge.textContent = isOrcaStep
+            ? (t.orca_mode ? `ORCA:${t.orca_mode.toUpperCase()}` : 'ORCA')
+            : 'xTB';
+        engBadge.title = isOrcaStep ? 'Computed with ORCA r2SCAN-3c DFT' : 'Computed with GFN2-xTB';
 
         const btnBox = document.createElement('div');
         btnBox.style.cssText = 'display:flex;gap:2px;';
@@ -111,7 +129,7 @@ export function renderSequenceList(dom, state, onModified) {
         };
 
         btnBox.append(flipBtn, upBtn, downBtn, delBtn);
-        sRow.append(badge, sName, fCount, btnBox);
+        sRow.append(badge, sName, engBadge, fCount, btnBox);
         dom.seqList.appendChild(sRow);
     });
 }
@@ -143,18 +161,23 @@ export function populateJunctions(dom, reports, junctionChoices) {
         const sel = document.createElement('select');
         sel.style.cssText = 'width:100%;padding:5px 8px;font-size:11.5px;border-radius:4px;border:1px solid #cbd5e1;';
 
-        (rep.all_candidates || []).forEach(cand => {
+        const jKey = String(rep.junction_index != null ? rep.junction_index : (jIdx + 1));
+        const activeChoice = junctionChoices[jKey] || rep.selected_candidate_id || null;
+
+        (rep.all_candidates || []).forEach((cand, cIdx) => {
             const opt = document.createElement('option');
             opt.value = cand.id;
-            opt.textContent = `${cand.label} (RMSD: ${cand.rmsd != null ? cand.rmsd.toFixed(4) : '--'} Å)`;
-            if (junctionChoices[jIdx] === cand.id || (!junctionChoices[jIdx] && cand.id.includes('mol'))) {
+            opt.textContent = (cand.label && cand.label.includes('RMSD:'))
+                ? cand.label
+                : `${cand.label} (RMSD: ${cand.rmsd != null ? cand.rmsd.toFixed(4) : '--'} Å)`;
+            if ((activeChoice && activeChoice === cand.id) || (!activeChoice && cIdx === 0)) {
                 opt.selected = true;
-                junctionChoices[jIdx] = cand.id;
+                junctionChoices[jKey] = cand.id;
             }
             sel.appendChild(opt);
         });
 
-        sel.onchange = () => { junctionChoices[jIdx] = sel.value; };
+        sel.onchange = () => { junctionChoices[jKey] = sel.value; };
         jBox.append(jHdr, sel);
         dom.juncList.appendChild(jBox);
 

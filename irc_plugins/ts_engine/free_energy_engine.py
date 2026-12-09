@@ -53,7 +53,8 @@ def compute_pathway_free_energy(
     trajectory: Dict[str, Any],
     model: Optional[Any] = None,
     solvent: str = "water",
-    log_fn: Optional[Any] = None
+    log_fn: Optional[Any] = None,
+    g_corr_override: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """
     Equip an IRC trajectory with rigorous solution-phase Gibbs Free Energy (ΔG°_soln) metrics,
@@ -144,45 +145,49 @@ def compute_pathway_free_energy(
     n_p = len(p_frags)
     log(f"  [Free Energy Engine] Molecularity: {n_r} reactant fragment(s) -> supermolecule -> {n_p} product fragment(s)")
 
-    # 1. Compute rigorous qRRHO free energy of TS supermolecule
-    thermo_ts = compute_species_gibbs_free_energy(
-        atoms_ts, charge=charge, mult=mult, solvent=solvent, is_ts=True,
-        e_el_override_kcal=e_ts_raw * EV_TO_KCAL
-    )
-    g_corr_ts = thermo_ts.get("G_corr_kcal", 0.0)
-
-    # 2. Compute qRRHO free energy of Reactant state
-    frag_props_r = None
-    if n_r > 1:
-        frag_props_r = compute_fragment_charges_and_multiplicities(atoms_r, r_frags, charge, mult, solvent=solvent)
-        g_corr_r_sum = 0.0
-        for f_idx, (f_chg, f_mult) in zip(r_frags, frag_props_r):
-            sub_atoms = Atoms(symbols=[symbols[i] for i in f_idx], positions=pos_r[f_idx])
-            sub_thermo = compute_species_gibbs_free_energy(sub_atoms, charge=f_chg, mult=f_mult, solvent=solvent, is_ts=False)
-            g_corr_r_sum += sub_thermo.get("G_corr_kcal", 0.0)
-        g_corr_r = g_corr_r_sum
+    # 1-3. Compute qRRHO thermal corrections (or use exact ORCA Freq corrections if supplied)
+    if g_corr_override is not None and len(g_corr_override) == 3:
+        g_corr_r, g_corr_ts, g_corr_p = (float(g_corr_override[0]), float(g_corr_override[1]), float(g_corr_override[2]))
+        log(f"  [Free Energy Engine] Using exact DFT Freq thermal corrections: G_corr(R)={g_corr_r:.2f}, G_corr(TS)={g_corr_ts:.2f}, G_corr(P)={g_corr_p:.2f} kcal/mol")
     else:
-        thermo_r = compute_species_gibbs_free_energy(
-            atoms_r, charge=charge, mult=mult, solvent=solvent, is_ts=False,
-            e_el_override_kcal=e_r_raw * EV_TO_KCAL
+        # 1. Compute rigorous qRRHO free energy of TS supermolecule
+        thermo_ts = compute_species_gibbs_free_energy(
+            atoms_ts, charge=charge, mult=mult, solvent=solvent, is_ts=True,
+            e_el_override_kcal=e_ts_raw * EV_TO_KCAL
         )
-        g_corr_r = thermo_r.get("G_corr_kcal", 0.0)
+        g_corr_ts = thermo_ts.get("G_corr_kcal", 0.0)
 
-    # 3. Compute qRRHO free energy of Product state
-    if n_p > 1:
-        frag_props_p = compute_fragment_charges_and_multiplicities(atoms_p, p_frags, charge, mult, solvent=solvent)
-        g_corr_p_sum = 0.0
-        for f_idx, (f_chg, f_mult) in zip(p_frags, frag_props_p):
-            sub_atoms = Atoms(symbols=[symbols[i] for i in f_idx], positions=pos_p[f_idx])
-            sub_thermo = compute_species_gibbs_free_energy(sub_atoms, charge=f_chg, mult=f_mult, solvent=solvent, is_ts=False)
-            g_corr_p_sum += sub_thermo.get("G_corr_kcal", 0.0)
-        g_corr_p = g_corr_p_sum
-    else:
-        thermo_p = compute_species_gibbs_free_energy(
-            atoms_p, charge=charge, mult=mult, solvent=solvent, is_ts=False,
-            e_el_override_kcal=e_p_raw * EV_TO_KCAL
-        )
-        g_corr_p = thermo_p.get("G_corr_kcal", 0.0)
+        # 2. Compute qRRHO free energy of Reactant state
+        if n_r > 1:
+            frag_props_r = compute_fragment_charges_and_multiplicities(atoms_r, r_frags, charge, mult, solvent=solvent)
+            g_corr_r_sum = 0.0
+            for f_idx, (f_chg, f_mult) in zip(r_frags, frag_props_r):
+                sub_atoms = Atoms(symbols=[symbols[i] for i in f_idx], positions=pos_r[f_idx])
+                sub_thermo = compute_species_gibbs_free_energy(sub_atoms, charge=f_chg, mult=f_mult, solvent=solvent, is_ts=False)
+                g_corr_r_sum += sub_thermo.get("G_corr_kcal", 0.0)
+            g_corr_r = g_corr_r_sum
+        else:
+            thermo_r = compute_species_gibbs_free_energy(
+                atoms_r, charge=charge, mult=mult, solvent=solvent, is_ts=False,
+                e_el_override_kcal=e_r_raw * EV_TO_KCAL
+            )
+            g_corr_r = thermo_r.get("G_corr_kcal", 0.0)
+
+        # 3. Compute qRRHO free energy of Product state
+        if n_p > 1:
+            frag_props_p = compute_fragment_charges_and_multiplicities(atoms_p, p_frags, charge, mult, solvent=solvent)
+            g_corr_p_sum = 0.0
+            for f_idx, (f_chg, f_mult) in zip(p_frags, frag_props_p):
+                sub_atoms = Atoms(symbols=[symbols[i] for i in f_idx], positions=pos_p[f_idx])
+                sub_thermo = compute_species_gibbs_free_energy(sub_atoms, charge=f_chg, mult=f_mult, solvent=solvent, is_ts=False)
+                g_corr_p_sum += sub_thermo.get("G_corr_kcal", 0.0)
+            g_corr_p = g_corr_p_sum
+        else:
+            thermo_p = compute_species_gibbs_free_energy(
+                atoms_p, charge=charge, mult=mult, solvent=solvent, is_ts=False,
+                e_el_override_kcal=e_p_raw * EV_TO_KCAL
+            )
+            g_corr_p = thermo_p.get("G_corr_kcal", 0.0)
 
     # 4. Construct continuous G_corr(k) along the path
     bonds = trajectory.get("bonds", [])
@@ -227,22 +232,14 @@ def compute_pathway_free_energy(
     d_p_end = float(np.linalg.norm(pos_p[pair_p[0]] - pos_p[pair_p[1]]))
     d_inf_p = max(5.00, d_ts_p + 2.50)
 
-    # Precompute screened electronic energies
+    # True relative electronic energies (never clamp away real uphill reaction energies!)
     e_el_raw_kcal = (raw_e - e_r_raw) * EV_TO_KCAL
-    e_el_screened = e_el_raw_kcal.copy()
-
-    # Screen unphysical uphill Coulomb cavity drag on forced asymptotic separation arms
-    for k in range(chem_end + 1, n_frames):
-        e_el_screened[k] = min(e_el_screened[k], e_el_screened[k - 1])
-    if n_r > 1 and frag_props_r and len(frag_props_r) >= 2 and (frag_props_r[0][0] * frag_props_r[1][0] < 0):
-        for k in range(chem_start - 1, -1, -1):
-            e_el_screened[k] = min(e_el_screened[k], e_el_screened[k + 1])
 
     # Build continuous G(k) = E_el(k) + G_corr(k) with exact mirror symmetry
     g_kcal = np.zeros(n_frames)
     for k in range(n_frames):
         pos_k = np.array(frames[k]["positions"])
-        e_el_k = float(e_el_screened[k])
+        e_el_k = float(e_el_raw_kcal[k])
 
         if k <= orig_ts_idx:
             d_val = float(np.linalg.norm(pos_k[pair_r[0]] - pos_k[pair_r[1]]))
@@ -279,8 +276,11 @@ def compute_pathway_free_energy(
     barrier_fwd = max(0.0, float(g_peak - min_reac_g))
     barrier_rev = max(0.0, float(g_peak - rxn_g))
 
-    # A step is only truly barrierless if it is downhill/thermoneutral AND has no significant forward barrier
-    is_barrierless = bool(barrier_fwd <= 0.50 and rxn_g <= 0.50)
+    # A true activated transition state must rise > 0.5 kcal/mol above BOTH reactant basin AND product endpoint.
+    # Otherwise the step is barrierless (either downhill or strictly uphill with no reverse saddle peak).
+    is_downhill_barrierless = bool(barrier_fwd <= 0.50 and rxn_g <= 0.50)
+    is_uphill_barrierless = bool(g_peak <= rxn_g + 0.50 and rxn_g > 0.50)
+    is_barrierless = bool(is_downhill_barrierless or is_uphill_barrierless)
 
     # Reaction coordinate s_arc alignment
     orig_s = [float(f.get("s_arc", float(k - orig_ts_idx))) for k, f in enumerate(frames)]
@@ -313,11 +313,16 @@ def compute_pathway_free_energy(
         s_offset = orig_s[0]
         new_s = [round(s - s_offset, 2) for s in orig_s]
 
-        barrier_fwd = max(0.0, float(rel_g_kcal[-1]))
-        barrier_rev = max(0.0, float(-rel_g_kcal[-1]))
+        min_reac_all = float(np.min(rel_g_kcal))
         rxn_g = float(rel_g_kcal[-1])
-        log(f"  [Free Energy Engine] Step is BARRIERLESS (ΔG‡_fwd = {barrier_fwd:.2f} <= 0.5 kcal/mol, ΔG_rxn = {rxn_g:+.2f} <= 0.5 kcal/mol). Suppressing fake TS.")
-        log(f"  [Free Energy Engine] ΔG‡_fwd = {barrier_fwd:.2f} kcal/mol, ΔG_rxn = {rxn_g:+.2f} kcal/mol")
+        if rxn_g > 0.0:
+            barrier_fwd = max(0.0, float(rxn_g - min(0.0, min_reac_all)))
+            barrier_rev = 0.0
+        else:
+            barrier_fwd = 0.0
+            barrier_rev = max(0.0, float(-rxn_g))
+        log(f"  [Free Energy Engine] Step is BARRIERLESS ({'uphill' if rxn_g > 0 else 'downhill'}, no saddle peak above endpoints). Suppressing fake TS.")
+        log(f"  [Free Energy Engine] ΔG‡_fwd = {barrier_fwd:.2f} kcal/mol, ΔG‡_rev = {barrier_rev:.2f} kcal/mol, ΔG_rxn = {rxn_g:+.2f} kcal/mol")
 
     # Update frame records
     for k, fr in enumerate(frames):

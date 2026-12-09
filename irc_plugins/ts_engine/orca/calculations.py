@@ -73,6 +73,15 @@ def run_orca_native_irc(atoms: Any, model: Any, solvent: str, log: Any, max_poin
         return None
 
     log(f"  ✓ Native ORCA IRC completed: {len(raw_frames)} frames along reaction path.")
+    # Ensure trajectory runs Reactants -> TS -> Products rather than Products -> TS -> Reactants
+    if len(raw_frames) >= 2:
+        from ..irc_runner import _branch_progress
+        p_first = np.array(raw_frames[0]["positions"])
+        p_last = np.array(raw_frames[-1]["positions"])
+        p_mid = np.array(raw_frames[int(np.argmax([f["energy_ev"] for f in raw_frames]))]["positions"])
+        if _branch_progress(p_mid, p_last, model) < _branch_progress(p_mid, p_first, model):
+            raw_frames = raw_frames[::-1]
+            log("  ↺ Reoriented Native ORCA IRC direction to match Reactants -> Products.")
     energies = [f["energy_ev"] for f in raw_frames]
     ts_idx = int(np.argmax(energies))
 
@@ -165,51 +174,79 @@ def run_orca_thermo_profile(atoms: Any, model: Any, solvent: str, log: Any, max_
         return base_traj
 
     g_ts = ts_res["gibbs_eh"]
+    e_ts_orca = ts_res.get("energy_eh")
     imag_freqs = ts_res.get("imaginary_freqs", [])
-    delta_g_std_eh = 1.89 / HARTREE_TO_KCAL if len(model.r_mols) > 1 else 0.0
+    std_comp_kcal = 1.894  # 1 atm -> 1 M standard state per translating solute molecule
 
-    if len(model.r_mols) > 1:
-        g_reac_sum = 0.0
-        for fi, pm in enumerate(model.r_mols):
-            f_idxs = [k for k in range(model.n_atoms) if model.frag_of[k] == fi]
-            if f_idxs:
+    def _run_endpoint_frags(mols_list, idx_fn, pos_end, prefix):
+        g_sum, corr_sum, ok = 0.0, 0.0, True
+        if len(mols_list) > 1:
+            for fi, pm in enumerate(mols_list):
+                f_idxs = idx_fn(fi)
+                if not f_idxs:
+                    continue
                 chg = int(sum(a.GetFormalCharge() for a in pm.GetAtoms()))
                 mult = int(sum(a.GetNumRadicalElectrons() for a in pm.GetAtoms())) + 1
                 syms = [model.symbols[k] for k in f_idxs]
-                sub_pos = pos_r[f_idxs]
                 f_res = run_orca_calc(
-                    syms, sub_pos, chg, mult, solvent, "Freq",
-                    log=log, name=f"reactant_frag_{fi+1}", nprocs=nprocs,
+                    syms, pos_end[f_idxs], chg, mult, solvent, "Freq",
+                    log=log, name=f"{prefix}_frag_{fi+1}", nprocs=nprocs,
                 )
-                if f_res.get("gibbs_eh") is not None:
-                    g_reac_sum += f_res["gibbs_eh"]
-        g_reac = g_reac_sum + delta_g_std_eh if g_reac_sum != 0.0 else g_ts - 0.03
-    else:
-        r_res = run_orca_calc(model.symbols, pos_r, model.charge, model.multiplicity, solvent,
-                              "Freq", log=log, name="reactant_freq", nprocs=nprocs)
-        g_reac = r_res.get("gibbs_eh") or r_res.get("energy_eh") or (g_ts - 0.03)
+                if f_res.get("gibbs_eh") is not None and f_res.get("energy_eh") is not None:
+                    g_sum += f_res["gibbs_eh"] + (std_comp_kcal / HARTREE_TO_KCAL)
+                    corr_sum += (f_res["gibbs_eh"] - f_res["energy_eh"]) * HARTREE_TO_KCAL + std_comp_kcal
+                else:
+                    ok = False
+        else:
+            f_res = run_orca_calc(
+                model.symbols, pos_end, model.charge, model.multiplicity, solvent, "Freq",
+                log=log, name=f"{prefix}_freq", nprocs=nprocs,
+            )
+            if f_res.get("gibbs_eh") is not None and f_res.get("energy_eh") is not None:
+                g_sum = f_res["gibbs_eh"] + (std_comp_kcal / HARTREE_TO_KCAL)
+                corr_sum = (f_res["gibbs_eh"] - f_res["energy_eh"]) * HARTREE_TO_KCAL + std_comp_kcal
+            else:
+                ok = False
+        return g_sum, corr_sum, ok
 
-    p_res = run_orca_calc(model.symbols, pos_p, model.charge, model.multiplicity, solvent,
-                          "Freq", log=log, name="product_freq", nprocs=nprocs)
-    g_prod = p_res.get("gibbs_eh") or p_res.get("energy_eh") or (g_reac - 0.01)
+    g_reac, g_corr_r_orca, ok_r = _run_endpoint_frags(
+        model.r_mols,
+        lambda fi: [k for k in range(model.n_atoms) if model.frag_of[k] == fi],
+        pos_r,
+        "reactant",
+    )
+    g_prod, g_corr_p_orca, ok_p = _run_endpoint_frags(
+        model.p_mols,
+        lambda fi: [k for k in range(model.n_atoms) if model.r2p.get(k, (-1, -1))[0] == fi],
+        pos_p,
+        "product",
+    )
+    g_ts_soln = g_ts + (std_comp_kcal / HARTREE_TO_KCAL)
+    g_corr_override = None
+    if ok_r and ok_p and e_ts_orca is not None:
+        g_corr_ts_orca = (g_ts - e_ts_orca) * HARTREE_TO_KCAL + std_comp_kcal
+        g_corr_override = (g_corr_r_orca, g_corr_ts_orca, g_corr_p_orca)
 
-    barrier_fwd_kcal = (g_ts - g_reac) * HARTREE_TO_KCAL
-    barrier_rev_kcal = (g_ts - g_prod) * HARTREE_TO_KCAL
-    delta_g_rxn_kcal = (g_prod - g_reac) * HARTREE_TO_KCAL
+    barrier_fwd_kcal = (g_ts_soln - g_reac) * HARTREE_TO_KCAL if ok_r else 0.0
+    barrier_rev_kcal = (g_ts_soln - g_prod) * HARTREE_TO_KCAL if ok_p else 0.0
+    delta_g_rxn_kcal = (g_prod - g_reac) * HARTREE_TO_KCAL if (ok_r and ok_p) else 0.0
 
     # Evaluate true DFT electronic energies across the IRC frames instead of synthesizing smoothstep curves
     eval_orca_dft_profile(base_traj["frames"], model, solvent, log, ts_index=ts_idx, nprocs=nprocs)
     from ..free_energy_engine import compute_pathway_free_energy
-    base_traj = compute_pathway_free_energy(base_traj, model, solvent=solvent, log_fn=log)
+    base_traj = compute_pathway_free_energy(
+        base_traj, model, solvent=solvent, log_fn=log, g_corr_override=g_corr_override
+    )
 
     thermo_info = {
+        "source": "orca_freq",
         "energy_type": "gibbs",
         "forward_barrier_kcal": round(float(base_traj["barriers"].get("forward_barrier_kcal", barrier_fwd_kcal)), 2),
         "reverse_barrier_kcal": round(float(base_traj["barriers"].get("reverse_barrier_kcal", barrier_rev_kcal)), 2),
         "reaction_energy_kcal": round(float(base_traj["barriers"].get("reaction_energy_kcal", delta_g_rxn_kcal)), 2),
-        "g_ts_eh": round(float(g_ts), 6),
-        "g_reactant_eh": round(float(g_reac), 6),
-        "g_product_eh": round(float(g_prod), 6),
+        "g_ts_eh": round(float(g_ts_soln), 6),
+        "g_reactant_eh": round(float(g_reac), 6) if ok_r else None,
+        "g_product_eh": round(float(g_prod), 6) if ok_p else None,
         "imaginary_freq_cm": imag_freqs,
         "n_imag": len(imag_freqs)
     }

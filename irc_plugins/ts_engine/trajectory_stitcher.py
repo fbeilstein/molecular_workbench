@@ -121,29 +121,13 @@ def stitch_multistep_trajectories(
             R, t = np.array(cand["R"]), np.array(cand["t"])
             is_refl = cand.get("is_reflected", False)
             refl_mat = np.array(cand.get("refl_mat", np.diag([-1.0, 1.0, 1.0])))
-            idxs_p, idxs_n = cand["prev_indices"], cand["next_indices"]
+            idxs_p, idxs_n = list(cand["prev_indices"]), list(cand["next_indices"])
             prev_syms = prev_step.get("symbols", [])
             prev_global_ids = prev_step.get("global_atom_ids", list(range(len(prev_syms))))
             prev_atom_labels = prev_step.get("atom_labels", [f"{s}{i}" for i, s in enumerate(prev_syms)])
 
-            # 3D distance refinement for matched junction atoms (prevent symmetry swap on H/methyl)
-            from scipy.optimize import linear_sum_assignment
-            prev_cut_pos = np.array(prev_step["frames"][p_cut].get("coords", prev_step["frames"][p_cut].get("positions", [])))
-            raw_next_cut_pos = np.array(next_step["frames"][n_cut].get("coords", next_step["frames"][n_cut].get("positions", [])))
-            if is_refl and len(raw_next_cut_pos) > 0:
-                raw_next_cut_pos = raw_next_cut_pos @ refl_mat
-            if len(prev_cut_pos) > 0 and len(raw_next_cut_pos) > 0 and len(idxs_p) > 0 and len(idxs_n) == len(idxs_p):
-                aligned_cut_pos = raw_next_cut_pos @ R.T + t
-                p_sub = prev_cut_pos[idxs_p]
-                n_sub = aligned_cut_pos[idxs_n]
-                D = np.linalg.norm(p_sub[:, None, :] - n_sub[None, :, :], axis=2)
-                for ia, ip in enumerate(idxs_p):
-                    for ib, in_idx in enumerate(idxs_n):
-                        if prev_syms[ip] != next_syms[in_idx]:
-                            D[ia, ib] = 1e6
-                r_ind, c_ind = linear_sum_assignment(D)
-                idxs_p = [idxs_p[i] for i in r_ind]
-                idxs_n = [idxs_n[j] for j in c_ind]
+            # Preserve exact graph-isomorphic pairing from graph_mapper (never run global
+            # element-only Hungarian swaps across heavy atoms, which corrupts CH3 <-> C#N etc.).
 
             # Map matching intermediate atoms to preserve their exact global ID and label
             for ip, in_idx in zip(idxs_p, idxs_n):
@@ -198,9 +182,13 @@ def stitch_multistep_trajectories(
                     raw_pos = raw_pos @ refl_mat
                 fr["coords"] = ((raw_pos @ R.T + t)[order]).round(4).tolist()
                 fr.pop("positions", None)
+            hero_p_idxs = list(cand.get("hero_prev_indices", idxs_p))
+            hero_n_orig = list(cand.get("hero_next_indices", idxs_n))
+            hero_n_reindexed = [inv_order[n] for n in hero_n_orig if n in inv_order]
             b_rmsd = cand["rmsd"]
         else:
             b_rmsd, idxs_p, idxs_n = 0.0, [], []
+            hero_p_idxs, hero_n_reindexed = [], []
             for i in range(len(next_syms)):
                 new_id = (max(used_global_ids) + 1) if used_global_ids else i
                 used_global_ids.add(new_id)
@@ -232,7 +220,10 @@ def stitch_multistep_trajectories(
             "next_symbols": out_next.get("symbols", []), "next_coords": align_pos.round(4).tolist(),
             "next_atom_labels": out_next.get("atom_labels", []),
             "next_coords_aligned": align_pos.round(4).tolist(), "next_coords_unaligned": orig_unaligned_cut.round(4).tolist(),
-            "matched_prev_indices": idxs_p, "matched_next_indices": list(range(len(idxs_p))) if cand else [],
+            "matched_prev_indices": hero_p_idxs if cand else [],
+            "matched_next_indices": hero_n_reindexed if cand else [],
+            "all_matched_prev_indices": idxs_p,
+            "all_matched_next_indices": list(range(len(idxs_p))) if cand else [],
             "all_candidates": all_cands, "selected_candidate_id": cand["id"] if cand else None,
             "is_reflected": (cand.get("is_reflected", False) if cand else False),
             "n_matched_atoms": len(idxs_p), "joint_rmsd_angstrom": b_rmsd, "rmsd": b_rmsd,
@@ -258,17 +249,44 @@ def stitch_multistep_trajectories(
             "start_frame": curr_idx, "end_frame": curr_idx + len(s_frames) - 1, "ts_frame": ts_frame,
             "is_barrierless": is_barrierless
         })
+        from .common import rcov
         k_bonds = step.get("bonds", [])
+        step_syms = step.get("symbols", [])
         raw_s = [float(fr.get("s_arc", idx * 0.1)) for idx, fr in enumerate(s_frames)]
         s_base, step_start_s = raw_s[0], (0.0 if k == 0 else accum_s + 0.15)
         raw_e = [float(fr.get("free_energy_kcal", fr.get("rel_energy_kcal", fr.get("energy_kcal", 0.0)))) for fr in s_frames]
         e_base = raw_e[0] if raw_e else 0.0
 
+        # Find true geometric bond-transfer frame so order_changed bonds switch at chemical transfer
+        # (even on barrierless steps where ts_idx is None or when variational ΔG TS sits during approach).
+        geom_switch_idx = ts_idx if (ts_idx is not None and not is_barrierless) else (len(s_frames) // 2)
+        active_rxn_bonds = [b for b in k_bonds if b.get("type") in ("forming", "breaking")]
+        if active_rxn_bonds and s_frames:
+            for cand_i, cand_fr in enumerate(s_frames):
+                cc = cand_fr.get("coords", cand_fr.get("positions", []))
+                if not cc:
+                    continue
+                switched = False
+                for ab in active_rxn_bonds:
+                    u, v = ab.get("from", 0), ab.get("to", 0)
+                    if u < len(cc) and v < len(cc) and u < len(step_syms) and v < len(step_syms):
+                        d_uv = float(np.linalg.norm(np.array(cc[u]) - np.array(cc[v])))
+                        thresh = 1.32 * (rcov(step_syms[u]) + rcov(step_syms[v]))
+                        if ab.get("type") == "forming" and d_uv <= thresh:
+                            switched = True
+                            break
+                        if ab.get("type") == "breaking" and d_uv > thresh:
+                            switched = True
+                            break
+                if switched:
+                    geom_switch_idx = cand_i
+                    break
+
         for f_i, fr in enumerate(s_frames):
             c = fr.get("coords", fr.get("positions", []))
             is_ts_pt = bool(ts_idx is not None and not is_barrierless and f_i == ts_idx)
             fr["coords"], fr["positions"], fr["step_index"], fr["is_ts"] = c, c, k + 1, is_ts_pt
-            fr["symbols"] = step.get("symbols", [])
+            fr["symbols"] = step_syms
             fr["atom_labels"] = list(step.get("atom_labels", []))
             fr["global_atom_ids"] = list(step.get("global_atom_ids", []))
             e_k = curr_energy_offset + (raw_e[f_i] - e_base)
@@ -277,11 +295,20 @@ def stitch_multistep_trajectories(
             step_bonds = []
             for b in k_bonds:
                 b_type = b.get("type")
-                r_ord = 0 if b_type == "forming" else b.get("r_order", 1)
-                p_ord = 0 if b_type == "breaking" else b.get("p_order", 1)
-                b_ord = r_ord if (ts_idx is None or f_i <= ts_idx) else p_ord
+                u, v = b.get("from", 0), b.get("to", 0)
+                if b_type in ("forming", "breaking") and u < len(c) and v < len(c) and u < len(step_syms) and v < len(step_syms):
+                    d_uv = float(np.linalg.norm(np.array(c[u]) - np.array(c[v])))
+                    thresh = 1.32 * (rcov(step_syms[u]) + rcov(step_syms[v]))
+                    if d_uv <= thresh:
+                        b_ord = b.get("p_order", 1) if b_type == "forming" else b.get("r_order", 1)
+                    else:
+                        b_ord = 0
+                else:
+                    r_ord = 0 if b_type == "forming" else b.get("r_order", 1)
+                    p_ord = 0 if b_type == "breaking" else b.get("p_order", 1)
+                    b_ord = r_ord if f_i < geom_switch_idx else p_ord
                 if b_ord > 0:
-                    step_bonds.append({"from": b.get("from", 0), "to": b.get("to", 0), "order": b_ord})
+                    step_bonds.append({"from": u, "to": v, "order": b_ord})
             fr["bonds"] = step_bonds
             master_frames.append(fr)
             curr_idx += 1
